@@ -50,6 +50,7 @@
     실패 건 표시하고 나머지 계속. 수수료는 건마다 그대로(환불 없음). 앱 하나만 고르면 그 앱 안에서만 묶는다.
   2026-11-03 📤 송금 보냄 — 💵 현금 대기 카드. 센트비로 보낸 직후 [📤 송금 보냄] → POST cash-payout/:id/sent {appId, sent?}(푸시 없음, 상태는 대기 그대로·앱은 '처리 중').
     입금 확인 뒤 [완료](이때만 완료 푸시). 보낸 건은 목록 아래 '송금 보냄' 구역으로, 🚫 차단+반려는 숨긴다(이미 돈이 나갔다).
+  2026-11-30 ✏️ 현금 카드 수정 전→후 diff(바뀐 칸만, 없으면 '바뀐 칸 없음') + 옛 규칙(보낸 뒤 수정→보냄 해제)으로 다시 뜬 건 ⚠️ 경고 · [보냄]/[보냄 취소]/[↩ 환불됨]은 전체 재조회 없이 그 카드만 즉시 갱신·구역 이동(11/29 load() 지연 수정) · 시도 스냅샷 ≠ 현재 정보 표시 · fetch no-store.
   2026-11-24 🤖 자동승인 판정 배지 — 📱 통신비 카드에 서버 항목.auto(rf /admin/airtime · 캐시드릴 /settlement/airtime) 를 한 줄로(대상·제외 사유·대기·뒤집힘·자동 송금 결과). 표시 전용.
   2026-11-08 ⏸ 보류 — 📱 통신비 대기 카드(rf 4앱·캐시드릴). [⏸ 보류] → POST <airtime>/:id/hold {appId, hold, reason?}(알림·환불 없음, 상태 대기 그대로). 보류 건은 맨 아래 '보류 — 보내지 마세요' 구역, [승인] 잠금(서버도 409 on_hold), 🟢 전체 승인·대기 합계에서 제외.
   2026-11-06 ⏸ 보류 — 💵 현금 대기 카드. [⏸ 보류] → POST cash-payout/:id/hold {appId, hold, reason?}(푸시·환불 없음, 상태 대기 그대로). 보류 건은 맨 아래 '보류 — 보내지 마세요' 구역, [완료]·[송금 보냄] 잠금(서버도 409 on_hold), 묶음 제외.
@@ -117,6 +118,13 @@
   /* ✏️ 유저 정보 수정(11/15, 서버 140) — 보라 테두리 + 바뀐 칸 전(빨강 취소선)/후(초록) */
   .cp-edited { margin:8px 0 4px; padding:8px 10px; border-radius:8px; background:rgba(168,85,247,.18); color:#e9d5ff; font-size:13px; font-weight:800; }
   .card.isedited { border:2px solid #a855f7; }
+  /* 11/30 오너: "뭘 어떻게 고쳤는지 안 보인다" — 수정 전 → 후 diff(바뀐 칸만), 바뀐 칸 없으면 그 말을 한다. */
+  .cp-edited .kv { display:block; font-weight:600; color:#f3e8ff; font-family:ui-monospace, Menlo, monospace; font-size:13px; margin-top:3px; }
+  .cp-edited .kv del { color:#fca5a5; text-decoration:line-through; }
+  .cp-edited .kv ins { color:#86efac; text-decoration:none; font-weight:800; }
+  .cp-edited .same { display:block; margin-top:3px; font-weight:600; color:#d8b4fe; }
+  .cp-edited .wassent { display:block; margin-top:6px; padding:6px 8px; border-radius:6px; background:#7f1d1d; color:#fee2e2; font-weight:800; }
+  .cp-att .snapdiff { color:#fcd34d; font-weight:800; font-size:12px; }
   .cp-f.changed { background:#2b2140; outline:1px solid #a855f7; }
   .cp-f .was { display:block; font-size:12px; color:#f87171; text-decoration:line-through; font-family:ui-monospace, Menlo, monospace; }
   .cp-f .now { display:block; font-size:15px; color:#86efac; font-weight:700; }
@@ -1558,6 +1566,7 @@
   async function api(url, method, body, k) {
     const res = await fetch(url, {
       method: method || 'GET',
+      cache: 'no-store',   // 11/30: 목록은 항상 서버에서(브라우저 휴리스틱 캐시 금지)
       headers: Object.assign({ 'Authorization': 'Bearer ' + (k || key()) }, body ? { 'Content-Type': 'application/json' } : {}),
       body: body ? JSON.stringify(body) : undefined,
     });
@@ -1641,6 +1650,28 @@
   /// 이름/성이 따로 있으면 합친 한 칸(fullName·accountHolder = "이름 성")은 중복이라 안 그린다. 옛 건(한 칸만)은 splitName 추측 그대로.
   function skipField(rc, k) {
     return (k === 'fullName' || k === 'accountHolder') && !!(rc && rc.firstName && rc.lastName);
+  }
+  // 11/30: recipient_history 한 항목 {before, after} 의 바뀐 칸 목록 [{label, before, after}] — 센트비 입력 모양(sentbeValue)으로.
+  function cpEditDiffs(le, country) {
+    const b = le && le.before && typeof le.before === 'object' ? le.before : {};
+    const a = le && le.after && typeof le.after === 'object' ? le.after : {};
+    const out = [];
+    FIELDS.forEach(([k, label]) => {
+      const bv = b[k] == null ? '' : String(b[k]).trim(); const av = a[k] == null ? '' : String(a[k]).trim();
+      if (bv === av) return;
+      if (skipField(a, k) && skipField(b, k)) return;
+      out.push({ label: label, before: bv ? sentbeValue(k, bv, country) : '(없음)', after: av ? sentbeValue(k, av, country) : '(지움)' });
+    });
+    return out;
+  }
+  // 11/30: 시도 스냅샷이 지금 카드의 수취 정보와 다른 칸 이름들(보낸 정보 ≠ 현재 정보 표시용).
+  function cpSnapDiffKeys(snap, cur) {
+    const keys = [];
+    FIELDS.forEach(([k, label]) => {
+      const sv = snap && snap[k] != null ? String(snap[k]).trim() : ''; const cv = cur && cur[k] != null ? String(cur[k]).trim() : '';
+      if (sv !== cv && (sv || cv) && !(skipField(snap, k) && skipField(cur, k))) keys.push(label);
+    });
+    return keys;
   }
 
   // 11/04 오너: 센트비 입력 칸 형식대로 보여주고 복사한다. 센트비 휴대폰 칸은 국가번호(+27 등)가 이미 고정이라
@@ -1727,8 +1758,18 @@
     const editedUnsent = (num(w.editCount) > 0 || refundedN > 0) && w.status === 'PENDING' && !w.sentAt;
     if (num(w.editCount) > 0 && le) {
       c.classList.add('isedited');
-      c.appendChild(el('div', 'cp-edited', '✏️ 유저가 정보 수정함 (' + num(w.editCount) + '/' + (num(w.editMax) || 3) + ') · ' + when(w.editedAt || le.at)
-        + (editedUnsent && !corr ? ' — 고친 정보로 센트비 재송금 후 [📤 재송금 보냄]' : '')));
+      // 11/30 오너: "기존에 뭐였고 뭘 어떻게 수정했는지가 안 보인다" — 마지막 수정의 전(before) → 후(after) 를 바뀐 칸만 바로 보여 준다.
+      const diffs = cpEditDiffs(le, w.country || '');
+      const box = el('div', 'cp-edited', '✏️ 유저가 정보 수정함 (' + num(w.editCount) + '/' + (num(w.editMax) || 3) + ') · ' + when(w.editedAt || le.at)
+        + (editedUnsent && !corr && diffs.length ? ' — 고친 정보로 센트비 재송금 후 [📤 재송금 보냄]' : ''));
+      if (diffs.length) diffs.forEach(d => { const kv = el('span', 'kv', d.label + ': '); const dl = el('del', null, d.before); const ins = el('ins', null, d.after); kv.append(dl, ' → ', ins); box.appendChild(kv); });
+      else box.appendChild(el('span', 'same', '바뀐 칸 없음 — 같은 정보로 저장만 눌렀어요(정보는 그대로). 그냥 보내면 돼요.'));
+      // ⚠️ 11/23~11/29 옛 규칙: 보낸 뒤 수정하면 '보냄' 표시를 지웠다(wasSent). 164 이관은 sent_at 있는 행만 시도로 옮겨서,
+      //   그 사이 수정된 건은 시도 0건·'보낼 것'으로 다시 떠 있다 — 이미 센트비로 나간 돈일 수 있다(11/28 이중 지급과 같은 모양). 보내기 전에 센트비 내역 확인.
+      if (le.wasSent === true && !w.sentAt && !atts.length && w.status === 'PENDING') {
+        box.appendChild(el('span', 'wassent', '⚠️ 이 수정은 [송금 보냄] 뒤에 있었어요 — 옛 규칙이 보냄 표시를 지워 "보낼 것"에 다시 떴습니다. 센트비 앱에서 이 이름으로 이미 보낸 송금(' + usd(w.netCents) + ')이 있는지 먼저 확인! 있으면 [📤 재송금 보냄]을 눌러 기록만 하세요(실제 송금 금지).'));
+      }
+      c.appendChild(box);
     }
     // ✏️ 정정본 대기(164): 보낸 뒤 고쳤다. 아래 수취 정보는 **실제 보낸 정보** 그대로 — 센트비가 돌려주면 [↩ 환불됨] 을 눌러야 정정본으로 바뀐다.
     if (corr && w.status === 'PENDING') {
@@ -1822,6 +1863,7 @@
         const dest = w.method === 'gcash' ? (snap.gcashNumber || '') : [snap.bankName, snap.accountNumber].filter(Boolean).join(' ');
         row.appendChild(el('span', 'who', when(a.sentAt) + (a.outcomeAt && a.outcome !== 'sent' ? ' → ' + when(a.outcomeAt) : '') + ' · ' + who + (dest ? ' · ' + dest : '') + (a.externalRef ? ' · ' + a.externalRef : '')));
         if (a.note) row.appendChild(el('span', 'who', '메모 ' + a.note));
+        { const dk = cpSnapDiffKeys(snap, w.recipient || {}); if (dk.length) row.appendChild(el('span', 'snapdiff', '≠ 지금 정보와 다름: ' + dk.join('·'))); }
         if (w.status === 'PENDING' && a.outcome === 'sent') {
           const br = el('button', 'refunded-btn', '↩ 센트비 환불됨'); br.type = 'button';
           br.onclick = () => attemptOutcome(w, c, a, 'refunded');
@@ -1964,10 +2006,17 @@
     try {
       const res = await api(rowBase(w) + '/' + encodeURIComponent(w.id) + '/sent', 'POST', { appId: rowApp(w), sent: sent, externalRef: externalRef }, rowKey(w));
       w.sentAt = sent ? (res.sentAt || new Date().toISOString()) : (res.sentAt || null);
-      rows.forEach(x => { if (x.id === w.id && x._src === w._src) x.sentAt = w.sentAt; });
+      // 11/30 오너: "보냄 누르면 바로 반영 안 되고 시간이 걸린다" — 11/29 f5c2f8c 가 여기서 load()(전체 목록 재조회·위험도 계산 최대 30초)를
+      //   돌렸다. 서버 응답(attempt)으로 이 카드만 즉시 다시 그리고 '송금 보냄' 구역으로 옮긴다. 목록 재조회는 안 한다.
+      if (w._src === 'rf') {
+        const list = Array.isArray(w.attempts) ? w.attempts.slice() : [];
+        if (sent && res.attempt) list.push({ attemptNo: res.attempt.attemptNo, sentAt: res.attempt.sentAt || w.sentAt, outcome: 'sent', outcomeAt: null, externalRef: externalRef || null, note: null, recipientSnapshot: Object.assign({}, w.recipient || {}) });
+        else if (!sent) { let i = -1; list.forEach((a, j) => { if (a && a.outcome === 'sent') i = j; }); if (i >= 0) list.splice(i, 1); }
+        w.attempts = list; w.liveAttempts = list.filter(a => a && a.outcome !== 'refunded').length;
+      }
+      rows.forEach(x => { if (x.id === w.id && x._src === w._src) { x.sentAt = w.sentAt; x.attempts = w.attempts; x.liveAttempts = w.liveAttempts; } });
       toast(sent ? (res.attempt && res.attempt.attemptNo > 1 ? '📤 재송금 보냄 기록 (시도 #' + res.attempt.attemptNo + ')' : '📤 송금 보냄 기록 (유저 알림 없음)') : '보냄 취소');
-      if (w._src === 'rf') load();   // 시도 목록·구역이 바뀐다 — 다시 그린다
-      else { keepPos(c, () => c.replaceWith(card(w))); renderSum(null); }
+      const nc = card(w); keepPos(c, () => c.replaceWith(nc)); placeCard(nc, w); renderSum(null);
     } catch (e) {
       const extra = e.code === 'attempt_in_flight' ? '\n\n이미 진행 중인 송금 시도가 있어요. 센트비가 돌려줬으면 그 시도에 [↩ 센트비 환불됨], 들어갔으면 [✅ 입금 완료]를 먼저 누르세요.'
         : e.code === 'no_attempt_to_undo' ? '\n\n마지막 시도가 이미 환불/완료로 기록돼 취소할 수 없어요.' : (e.httpStatus === 404 ? '\n(서버가 아직 이 기능을 모를 수 있어요)' : '');
@@ -2006,7 +2055,12 @@
       const res = await api(path, 'POST', { appId: rowApp(w), note: note }, rowKey(w));
       if (outcome === 'refunded') {
         toast('↩ 시도 #' + a.attemptNo + ' 환불됨 기록' + (res.correctionApplied ? ' · 정정본 적용' : '') + (num(res.liveAttempts) ? '' : ' · 이제 반려(환급) 가능'));
-        load();
+        // 11/30: 전체 재조회(느림) 대신 이 카드만 즉시 갱신 — 시도 결과·sentAt(서버 재계산값)·정정본 적용(recipient 교체).
+        (Array.isArray(w.attempts) ? w.attempts : []).forEach(x => { if (x && x.attemptNo === a.attemptNo) { x.outcome = 'refunded'; x.outcomeAt = (res.attempt && res.attempt.outcomeAt) || new Date().toISOString(); if (note) x.note = note; } });
+        w.liveAttempts = num(res.liveAttempts); w.sentAt = res.sentAt || null;
+        if (res.correctionApplied && w.recipientCorrection && typeof w.recipientCorrection === 'object') { w.recipient = w.recipientCorrection; w.recipientCorrection = null; w.correctedAt = null; }
+        rows.forEach(x => { if (x.id === w.id && x._src === w._src) Object.assign(x, { attempts: w.attempts, liveAttempts: w.liveAttempts, sentAt: w.sentAt, recipient: w.recipient, recipientCorrection: w.recipientCorrection }); });
+        const nc = card(w); keepPos(c, () => c.replaceWith(nc)); placeCard(nc, w); renderSum(null);
       } else {
         keepPos(c, () => collapse(w, c, 'ok', '✅ 완료 기록 (시도 #' + a.attemptNo + ')'));
         toast('완료 처리됨');
@@ -2096,6 +2150,28 @@
     fn();
     const now = prev ? prev.nextElementSibling : (parent && parent.firstElementChild);
     if (now) window.scrollBy(0, now.getBoundingClientRect().top - top0);
+  }
+  // 11/30: 카드 하나를 '보낼 것' ↔ '📤 송금 보냄' 구역으로 옮긴다(대기 탭만). 구역 머리(.cp-divider)가 없으면 만들고, 건수를 다시 센다.
+  //   보낸 건은 구역 맨 위(최근에 보낸 게 위로 — 11/23 오너), 보낼 것은 구역 맨 아래.
+  function placeCard(c, w) {
+    const pl = $('cashList'); if (!pl || status !== 'PENDING' || !c.isConnected) return;
+    const sentDiv = () => Array.from(pl.querySelectorAll('.cp-divider')).find(d => !d.classList.contains('held')) || null;
+    const heldDiv = () => pl.querySelector('.cp-divider.held');
+    if (w.sentAt) {
+      let d = sentDiv();
+      if (!d) { d = el('div', 'cp-divider', ''); const h = heldDiv(); if (h) pl.insertBefore(d, h); else pl.appendChild(d); }
+      pl.insertBefore(c, d.nextSibling);
+    } else {
+      const d = sentDiv() || heldDiv();
+      if (d) pl.insertBefore(c, d); else pl.appendChild(c);
+    }
+    const d = sentDiv();
+    if (d) {
+      let n = 0, x = d.nextElementSibling;
+      while (x && !x.classList.contains('cp-divider')) { if (x.classList.contains('card')) n++; x = x.nextElementSibling; }
+      if (!n) d.remove();
+      else d.textContent = '📤 송금 보냄 — 입금 확인 대기 ' + n + '건 (들어갔으면 [완료] · 센트비가 돌려줬으면 그 시도에 [↩ 환불됨])';
+    }
   }
 
   function openReject(w, c, panel) {
