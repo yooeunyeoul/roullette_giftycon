@@ -121,6 +121,22 @@
   .cp-f .was { display:block; font-size:12px; color:#f87171; text-decoration:line-through; font-family:ui-monospace, Menlo, monospace; }
   .cp-f .now { display:block; font-size:15px; color:#86efac; font-weight:700; }
   .acts .blk.strong { background:#991b1b; color:#fff; padding:13px; font-size:15px; }
+  /* 💸 송금 시도(11/29, 서버 164) */
+  .cp-attempts { margin:8px 0 4px; padding:8px 10px; border-radius:8px; background:rgba(59,130,246,.10); border:1px solid rgba(59,130,246,.35); font-size:13px; }
+  .cp-attempts .h { font-weight:800; color:#bcd0ff; margin-bottom:4px; }
+  .cp-att { display:flex; flex-wrap:wrap; align-items:center; gap:6px; padding:4px 0; border-top:1px dashed rgba(148,163,184,.25); }
+  .cp-att:first-of-type { border-top:none; }
+  .cp-att .st { font-weight:800; padding:2px 8px; border-radius:999px; font-size:12px; }
+  .cp-att .st.sent { background:#1d4ed8; color:#fff; }
+  .cp-att .st.completed { background:#065f46; color:#d1fae5; }
+  .cp-att .st.refunded { background:#7f1d1d; color:#fecaca; }
+  .cp-att .who { color:#cbd5e1; font-family:ui-monospace, Menlo, monospace; font-size:12px; }
+  .cp-att button { padding:6px 10px; font-size:13px; border-radius:8px; border:none; font-weight:800; }
+  .cp-att .refunded-btn { background:#7f1d1d; color:#fff; }
+  .cp-att .paid-btn { background:#047857; color:#fff; }
+  .cp-corr { margin:8px 0 4px; padding:8px 10px; border-radius:8px; background:rgba(234,179,8,.16); border:1px solid rgba(234,179,8,.5); color:#fde68a; font-size:13px; font-weight:800; }
+  .cp-corr .kv { display:block; font-weight:600; color:#fef3c7; font-family:ui-monospace, Menlo, monospace; font-size:13px; margin-top:2px; }
+  .acts .fail.locked { opacity:.45; }
   /* 📱 에어타임 승인(2026-10-18) */
   #modeSeg button.on { background:#2a3550; color:#fff; border-color:#4f7cff; }
   .air-bal { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin-bottom:10px; font-size:14px; }
@@ -1464,8 +1480,11 @@
 <script>
 // ── 💵 현금 받기(GCash·은행) (2026-11-02) ──────────────────────────────────────
 //   위 두 스크립트와 **독립**(공유 상태 없음, #toast 만 빌려 쓴다). 모드 전환은 에어타임 스크립트의 setMode 가 한다.
-//   서버(rf): GET /admin/cash-payout?appId=&status= · POST /:id/complete {appId, note?} · POST /:id/reject {appId, reason, reasonCode?}
+//   서버(rf): GET /admin/cash-payout?appId=&status= · POST /:id/complete {appId, note?, attemptNo?} · POST /:id/reject {appId, reason, reasonCode?}
 //     전부 settlementAuth(정산 키) — 서버는 돈을 보내지 않는다(오너가 센트비로 손 송금 → 기록만).
+//   ★ 11/29 송금 시도(서버 164): [송금 보냄] = 시도 1건(attempts[]), 시도별 [↩ 환불됨](캐시 환급 아님·정정본 적용) / [✅ 입금 완료], 환불 뒤 [📤 재송금] = 시도 2.
+//     살아 있는 시도(sent/completed)가 있으면 서버가 [반려](캐시 환급)를 409 live_attempts 로 막는다 — 콘솔은 버튼을 🔒 잠근다.
+//     보낸 뒤 유저가 정보를 고치면 recipient(실제 보낸 정보)는 그대로, recipientCorrection(정정본)만 뱃지로 뜬다 — "보낼 것"에 재노출되지 않는다(11/28 이중 지급 원인).
 //   캐시드릴: 백엔드 이식 중. 같은 계약을 /api/v1/settlement/cash-payout 에 둔다고 가정(에어타임과 같은 prefix) — 404 면 "준비 중".
 //   ⚠️ 금액은 전부 센트(amountCents·feeCents·netCents). netLocal 은 현지통화 금액(소수 그대로, 시장 환율 참고값).
 //   ⚠️ 스위치가 꺼져 데이터가 없어도(빈 배열·필드 누락·summary 없음) 깨지지 않게 전부 기본값으로 읽는다.
@@ -1698,11 +1717,29 @@
     c.appendChild(badges);
     // ✏️ 유저가 받는 정보를 고쳤다(11/15 서버 140). 고친 뒤 아직 안 보냈으면 재송금 안내.
     const le = w.lastEdit && typeof w.lastEdit === 'object' ? w.lastEdit : null;
-    const editedUnsent = num(w.editCount) > 0 && w.status === 'PENDING' && !w.sentAt;
+    // 💸 11/29 송금 시도(서버 164, rf 만 — 캐시드릴 백엔드는 모른다 → 빈 배열 = 종전 모양)
+    const atts = w._src === 'rf' && Array.isArray(w.attempts) ? w.attempts : [];
+    const liveN = atts.filter(a => a && a.outcome !== 'refunded').length;
+    const openAtt = atts.find(a => a && a.outcome === 'sent') || null;
+    const refundedN = atts.filter(a => a && a.outcome === 'refunded').length;
+    const corr = w._src === 'rf' && w.recipientCorrection && typeof w.recipientCorrection === 'object' ? w.recipientCorrection : null;
+    // 아직 안 보낸 건인데 (a) 보내기 전 유저가 고쳤거나 (b) 환불된 시도가 있다(정정본 적용됨) → "재송금" 안내
+    const editedUnsent = (num(w.editCount) > 0 || refundedN > 0) && w.status === 'PENDING' && !w.sentAt;
     if (num(w.editCount) > 0 && le) {
       c.classList.add('isedited');
       c.appendChild(el('div', 'cp-edited', '✏️ 유저가 정보 수정함 (' + num(w.editCount) + '/' + (num(w.editMax) || 3) + ') · ' + when(w.editedAt || le.at)
-        + (editedUnsent ? ' — 고친 정보로 센트비 재송금 후 [송금 보냄]' : '')));
+        + (editedUnsent && !corr ? ' — 고친 정보로 센트비 재송금 후 [📤 재송금 보냄]' : '')));
+    }
+    // ✏️ 정정본 대기(164): 보낸 뒤 고쳤다. 아래 수취 정보는 **실제 보낸 정보** 그대로 — 센트비가 돌려주면 [↩ 환불됨] 을 눌러야 정정본으로 바뀐다.
+    if (corr && w.status === 'PENDING') {
+      const box = el('div', 'cp-corr', '✏️ 정정본 대기 — 유저가 보낸 뒤 정보를 고쳤어요(' + when(w.correctedAt || w.editedAt) + '). 아래는 실제 보낸 정보예요. 센트비가 돌려주면 그 시도에 [↩ 환불됨] → 정정본으로 바뀌고 [📤 재송금]');
+      FIELDS.forEach(([k, label]) => {
+        const v = corr[k]; const before = (w.recipient || {})[k];
+        if (v == null || String(v).trim() === '' || skipField(corr, k)) return;
+        if (String(before == null ? '' : before) === String(v)) return;
+        box.appendChild(el('span', 'kv', label + ': ' + (before == null ? '(없음)' : sentbeValue(k, String(before), w.country || '')) + ' → ' + sentbeValue(k, String(v), w.country || '')));
+      });
+      c.appendChild(box);
     }
 
     // ⚠️ 11/23 오너: 계좌번호가 그 유저 휴대폰 번호로 끝나면 전자지갑(DANA·OVO·GoPay 가상계좌) 의심.
@@ -1772,29 +1809,59 @@
     if (w.status === 'DENIED' && w.denialReason) c.appendChild(el('div', 'meta', '반려 코드: ' + w.denialReason));
     if (w.adminNote) c.appendChild(el('div', 'meta', '메모: ' + w.adminNote));
 
+    // 💸 송금 시도 목록(164) — 시도마다 보낸 정보·결과. 열린(sent) 시도엔 [↩ 환불됨]·[✅ 입금 완료].
+    if (atts.length) {
+      const box = el('div', 'cp-attempts');
+      box.appendChild(el('div', 'h', '💸 송금 시도 ' + atts.length + '회 · 살아 있는 시도 ' + liveN + (liveN ? ' — 돈이 나가 있어요. 반려(캐시 환급) 불가' : ' — 반려 가능')));
+      const OUT = { sent: '📤 보냄 · 진행 중', completed: '✅ 입금 완료', refunded: '↩ 환불됨' };
+      atts.forEach(a => {
+        const row = el('div', 'cp-att');
+        row.appendChild(el('span', 'st ' + (a.outcome || 'sent'), '#' + a.attemptNo + ' ' + (OUT[a.outcome] || a.outcome)));
+        const snap = a.recipientSnapshot && typeof a.recipientSnapshot === 'object' ? a.recipientSnapshot : {};
+        const who = [snap.firstName, snap.lastName].filter(Boolean).join(' ') || snap.fullName || snap.accountHolder || '';
+        const dest = w.method === 'gcash' ? (snap.gcashNumber || '') : [snap.bankName, snap.accountNumber].filter(Boolean).join(' ');
+        row.appendChild(el('span', 'who', when(a.sentAt) + (a.outcomeAt && a.outcome !== 'sent' ? ' → ' + when(a.outcomeAt) : '') + ' · ' + who + (dest ? ' · ' + dest : '') + (a.externalRef ? ' · ' + a.externalRef : '')));
+        if (a.note) row.appendChild(el('span', 'who', '메모 ' + a.note));
+        if (w.status === 'PENDING' && a.outcome === 'sent') {
+          const br = el('button', 'refunded-btn', '↩ 센트비 환불됨'); br.type = 'button';
+          br.onclick = () => attemptOutcome(w, c, a, 'refunded');
+          const bp = el('button', 'paid-btn', '✅ 입금 완료'); bp.type = 'button';
+          bp.disabled = blocked;
+          bp.onclick = () => attemptOutcome(w, c, a, 'completed');
+          row.append(br, bp);
+        }
+        box.appendChild(row);
+      });
+      c.appendChild(box);
+    }
+
     if (w.status === 'PENDING') {
       const sent = !!w.sentAt;
       // ⏸ 보류(11/06) — 보내지 않고 며칠 뒤 다시 본다. 이미 보낸(sent) 건엔 걸지 않는다.
       const held = !!w.heldAt && !sent;
       if (held) c.classList.add('isheld');
       if (sent) c.classList.add('issent');
-      // 🕒 11/15: 보낸 건은 서버가 보냄 14일 뒤 자동 완료한다(CASH_PAYOUT_AUTO_COMPLETE_DAYS). 그 전엔 반려·환불 가능.
-      if (sent) { const ad = new Date(new Date(w.sentAt).getTime() + 14 * 864e5); c.appendChild(el('div', 'meta', '🕒 ' + (ad.getMonth() + 1) + '/' + ad.getDate() + ' 자동 완료 (그 전엔 반려·환불 가능)')); }
-      else if (editedUnsent) c.appendChild(el('div', 'meta', '🕒 자동 완료 시계 멈춤 — 다시 [송금 보냄] 누른 날부터 14일'));
+      // 🕒 11/15: 보낸 건은 서버가 보냄 14일 뒤 자동 완료한다(CASH_PAYOUT_AUTO_COMPLETE_DAYS). 164: 마지막 살아 있는 시도 기준.
+      if (sent) { const ad = new Date(new Date(w.sentAt).getTime() + 14 * 864e5); c.appendChild(el('div', 'meta', '🕒 ' + (ad.getMonth() + 1) + '/' + ad.getDate() + ' 자동 완료' + (liveN ? ' (돌아오면 그 시도에 [↩ 환불됨] 먼저)' : ' (그 전엔 반려·환불 가능)'))); }
+      else if (editedUnsent) c.appendChild(el('div', 'meta', refundedN ? '↩ 환불된 시도 ' + refundedN + '회 · 정정본 적용됨 — 지금 정보로 센트비 재송금 후 [📤 재송금 보냄] (14일 시계는 그날부터)' : '🕒 자동 완료 시계 멈춤 — 다시 [송금 보냄] 누른 날부터 14일'));
       { const r0v = normRisk(w.risk); window.__SV.verdict(c, { id: w.id, pending: true, blocked: blocked, held: held, sent: sent, holdReason: (w.holdReason || '') + (held ? ' · ' + when(w.heldAt) : ''), riskLevel: r0v && r0v.level, risk: r0v }); }
       const acts = el('div', 'acts');
-      const bf = el('button', 'fail', '반려');
+      // 🔒 164: 살아 있는 시도가 있으면 반려(캐시 환급) 잠금 — 서버도 409 로 막는다. 센트비 환불 확인 → [↩ 환불됨] 뒤에 열린다.
+      const rejectLocked = liveN > 0;
+      const bf = el('button', 'fail' + (rejectLocked ? ' locked' : ''), rejectLocked ? '반려 🔒' : '반려');
+      if (rejectLocked) bf.title = '살아 있는 송금 시도 ' + liveN + '건 — 돈이 나가 있어요. 센트비 환불을 확인하고 그 시도에 [↩ 환불됨] 을 누른 뒤 반려하세요.';
       const bo = el('button', 'ok', blocked || held ? '완료 🔒' : sent ? '완료 (입금 확인)' : '완료');
       bf.type = bo.type = 'button';
       bo.disabled = blocked || held;
       const panel = el('div', 'cp-panel hidden');
-      bo.onclick = () => openComplete(w, c, panel);
-      bf.onclick = () => openReject(w, c, panel);
-      // 📤 송금 보냄(11/03) — 센트비로 보낸 직후 누른다. 11/15부터 유저에게 "보냈어요·안 오면 번호 인증 확인" 푸시(건당 1회). 되돌릴 수 있음. 보낸 건은 [보냄 취소].
-      const bs = el('button', sent ? 'unsent' : 'sent', sent ? '보냄 취소' : editedUnsent ? '📤 재송금 보냄' : '📤 송금 보냄');
+      bo.onclick = () => openComplete(w, c, panel, openAtt ? openAtt.attemptNo : null);
+      bf.onclick = () => { if (rejectLocked) { alert(bf.title); return; } openReject(w, c, panel); };
+      // 📤 송금 보냄(11/03) — 센트비로 보낸 직후 누른다. 11/15부터 유저에게 "보냈어요·안 오면 번호 인증 확인" 푸시(시도당 1회).
+      //   164: 보낸 건은 [보냄 취소(잘못 누름)] — 마지막 시도가 아직 '진행 중'일 때만 지워진다. 환불된 뒤엔 [📤 재송금 보냄] = 시도 2.
+      const bs = el('button', sent ? 'unsent' : 'sent', sent ? '보냄 취소 (잘못 누름)' : editedUnsent ? '📤 재송금 보냄' : '📤 송금 보냄');
       bs.type = 'button';
       bs.disabled = (blocked || held) && !sent;
-      bs.onclick = () => markSent(w, c, !sent);
+      bs.onclick = () => markSent(w, c, !sent, { resend: !sent && refundedN > 0 });
       // 고친 뒤 아직 안 보낸 건은 [완료] 없이 [반려]·[재송금 보냄]만(먼저 다시 보내야 한다).
       if (editedUnsent) acts.append(bf, bs); else acts.append(bf, bs, bo);
       c.append(acts);
@@ -1882,20 +1949,71 @@
     }
   }
 
-  // ── 📤 송금 보냄(2026-11-03) ── POST .../cash-payout/:id/sent { appId, sent } — 푸시 없음, 상태는 대기 그대로.
-  async function markSent(w, c, sent) {
-    const btns = c.querySelectorAll('.acts button'); btns.forEach(b => b.disabled = true);
+  // ── 📤 송금 보냄(2026-11-03 · 11/29 164) ── POST .../cash-payout/:id/sent { appId, sent, externalRef?, note? } — 상태는 대기 그대로.
+  //   rf: sent=true 는 송금 시도 1건 추가(열린 시도가 있으면 409 attempt_in_flight — 이중 송금 방지), sent=false 는 마지막 '진행 중' 시도 삭제.
+  //   재송금(환불 뒤)이면 센트비 송금번호(AE…)를 한 번 묻는다(선택) — 나중에 센트비 내역과 대조할 근거.
+  async function markSent(w, c, sent, o) {
+    o = o || {};
+    let externalRef;
+    if (sent && o.resend && w._src === 'rf') {
+      const v = prompt('📤 재송금 보냄 — 센트비 송금번호(AE…)가 있으면 적어 주세요(선택, 비워도 됨)\n\n' + summaryLine(w), '');
+      if (v === null) return;
+      externalRef = v.trim() || undefined;
+    }
+    const btns = c.querySelectorAll('.acts button, .cp-att button'); btns.forEach(b => b.disabled = true);
     try {
-      const res = await api(rowBase(w) + '/' + encodeURIComponent(w.id) + '/sent', 'POST', { appId: rowApp(w), sent: sent }, rowKey(w));
-      w.sentAt = sent ? (res.sentAt || new Date().toISOString()) : null;
+      const res = await api(rowBase(w) + '/' + encodeURIComponent(w.id) + '/sent', 'POST', { appId: rowApp(w), sent: sent, externalRef: externalRef }, rowKey(w));
+      w.sentAt = sent ? (res.sentAt || new Date().toISOString()) : (res.sentAt || null);
       rows.forEach(x => { if (x.id === w.id && x._src === w._src) x.sentAt = w.sentAt; });
-      keepPos(c, () => c.replaceWith(card(w)));
-      renderSum(null);
-      toast(sent ? '📤 송금 보냄 기록 (유저 알림 없음)' : '보냄 취소');
+      toast(sent ? (res.attempt && res.attempt.attemptNo > 1 ? '📤 재송금 보냄 기록 (시도 #' + res.attempt.attemptNo + ')' : '📤 송금 보냄 기록 (유저 알림 없음)') : '보냄 취소');
+      if (w._src === 'rf') load();   // 시도 목록·구역이 바뀐다 — 다시 그린다
+      else { keepPos(c, () => c.replaceWith(card(w))); renderSum(null); }
     } catch (e) {
-      alert((sent ? '송금 보냄' : '보냄 취소') + ' 실패: ' + e.message + (e.httpStatus === 404 ? '\n(서버가 아직 이 기능을 모를 수 있어요)' : ''));
+      const extra = e.code === 'attempt_in_flight' ? '\n\n이미 진행 중인 송금 시도가 있어요. 센트비가 돌려줬으면 그 시도에 [↩ 센트비 환불됨], 들어갔으면 [✅ 입금 완료]를 먼저 누르세요.'
+        : e.code === 'no_attempt_to_undo' ? '\n\n마지막 시도가 이미 환불/완료로 기록돼 취소할 수 없어요.' : (e.httpStatus === 404 ? '\n(서버가 아직 이 기능을 모를 수 있어요)' : '');
+      alert((sent ? '송금 보냄' : '보냄 취소') + ' 실패: ' + e.message + extra);
       btns.forEach(b => b.disabled = false);
       c.querySelectorAll('.acts .ok').forEach(b => b.disabled = w.payoutBlocked === true);
+      if (e.httpStatus === 409) load();
+    }
+  }
+
+  // ── 💸 시도 결과(11/29 164) ── POST .../cash-payout/:id/attempts/:n/refunded | /completed { appId, note? }
+  //   refunded: 센트비가 돌려줌 → 시도만 죽고 신청은 대기 그대로(캐시 환급 아님!). 정정본이 있으면 그 정보로 바뀌어 "보낼 것"에 [📤 재송금 보냄]으로 뜬다.
+  //   completed: 입금 확인 → 신청 완료 + "송금 완료" 푸시(기존 [완료]와 같다).
+  async function attemptOutcome(w, c, a, outcome) {
+    const snap = a.recipientSnapshot && typeof a.recipientSnapshot === 'object' ? a.recipientSnapshot : {};
+    const who = [snap.firstName, snap.lastName].filter(Boolean).join(' ') || snap.fullName || snap.accountHolder || '';
+    const corr = w.recipientCorrection && typeof w.recipientCorrection === 'object';
+    const others = (Array.isArray(w.attempts) ? w.attempts : []).filter(x => x.attemptNo !== a.attemptNo && x.outcome !== 'refunded').length;
+    let note;
+    if (outcome === 'refunded') {
+      const v = prompt('↩ 시도 #' + a.attemptNo + ' 센트비 환불됨으로 기록할까요?\n\n' + summaryLine(w) + '\n보낸 이름: ' + who + ' · ' + when(a.sentAt)
+        + '\n\n· 캐시 환급은 아니에요(신청은 대기 그대로)' + (corr ? '\n· 유저 정정본이 적용돼 [📤 재송금 보냄] 대기로 바뀜' : '\n· 같은 정보로 다시 보내거나, 환불이 맞으면 그 뒤 [반려]로 캐시 환급')
+        + (others ? '\n⚠️ 이 신청에 살아 있는 다른 시도 ' + others + '건이 있어요 — 그 건은 그대로예요.' : '')
+        + '\n\n⚠️ 먼저 센트비 앱에서 같은 수취인 이후 "송금 완료" 건이 없는지, 오너가 재송금한 건이 없는지 확인했나요?'
+        + '\n\n메모(선택 · 센트비 송금번호 AE…):', a.externalRef || '');
+      if (v === null) return;
+      note = v.trim() || undefined;
+    } else {
+      if (w.payoutBlocked === true) { alert('차단 계정이라 완료할 수 없어요. 보내지 마세요.'); return; }
+      if (!confirm(window.__holdWarn(normRisk(w.risk)) + '✅ 시도 #' + a.attemptNo + ' 입금이 확인됐나요?\n\n' + summaryLine(w) + '\n보낸 이름: ' + who + ' · ' + when(a.sentAt)
+        + '\n\n신청을 완료로 기록하고 유저에게 "송금 완료" 푸시가 갑니다.')) return;
+    }
+    const btns = c.querySelectorAll('.acts button, .cp-att button'); btns.forEach(b => b.disabled = true);
+    try {
+      const path = rowBase(w) + '/' + encodeURIComponent(w.id) + '/attempts/' + encodeURIComponent(a.attemptNo) + '/' + outcome;
+      const res = await api(path, 'POST', { appId: rowApp(w), note: note }, rowKey(w));
+      if (outcome === 'refunded') {
+        toast('↩ 시도 #' + a.attemptNo + ' 환불됨 기록' + (res.correctionApplied ? ' · 정정본 적용' : '') + (num(res.liveAttempts) ? '' : ' · 이제 반려(환급) 가능'));
+        load();
+      } else {
+        keepPos(c, () => collapse(w, c, 'ok', '✅ 완료 기록 (시도 #' + a.attemptNo + ')'));
+        toast('완료 처리됨');
+      }
+    } catch (e) {
+      alert((outcome === 'refunded' ? '환불됨 기록' : '입금 완료') + ' 실패: ' + e.message + (e.httpStatus === 404 ? '\n(서버가 아직 이 기능을 모를 수 있어요)' : ''));
+      btns.forEach(b => b.disabled = false);
       if (e.httpStatus === 409) load();
     }
   }
@@ -1934,13 +2052,14 @@
   }
 
   // 11/11 오너: 메모 입력칸 없앤다(센트비 번호 복사도 안 돼 못 쓴다) — [완료] = 확인/취소 다이얼로그 하나.
-  async function openComplete(w, c, panel) {
+  async function openComplete(w, c, panel, attemptNo) {
     if (w.payoutBlocked === true) { alert('차단 계정이라 완료할 수 없어요. 보내지 마세요.'); return; }
     const notSent = cpNotSentWarn(w);
     if (!confirm(window.__holdWarn(normRisk(w.risk)) + (notSent || ('입금이 확인됐나요?\n\n' + summaryLine(w) + '\n\n완료로 기록하고 유저에게 "송금 완료" 푸시가 갑니다.')))) return;
-    c.querySelectorAll('.acts button').forEach(b => b.disabled = true);
+    c.querySelectorAll('.acts button, .cp-att button').forEach(b => b.disabled = true);
     try {
-      await api(rowBase(w) + '/' + encodeURIComponent(w.id) + '/complete', 'POST', { appId: rowApp(w) }, rowKey(w));
+      // 164: 열린 시도 번호를 함께 보낸다(서버가 그 시도를 completed 로). 없으면 종전처럼.
+      await api(rowBase(w) + '/' + encodeURIComponent(w.id) + '/complete', 'POST', Object.assign({ appId: rowApp(w) }, attemptNo ? { attemptNo: attemptNo } : {}), rowKey(w));
       keepPos(c, () => collapse(w, c, 'ok', '✅ 완료 기록'));
       toast('완료 처리됨');
     } catch (e) {
@@ -2006,7 +2125,7 @@
         collapse(w, c, 'bad', '반려됨 — 캐시 ' + num(r.refunded != null ? r.refunded : refund).toLocaleString('ko-KR') + ' 환불');
         toast('반려 + 환불');
       } catch (e) {
-        alert('반려 실패: ' + e.message);
+        alert('반려 실패: ' + e.message + (e.code === 'live_attempts' ? '\n\n살아 있는 송금 시도가 있어요(돈이 나가 있음). 센트비 환불을 확인하고 그 시도에 [↩ 센트비 환불됨] 을 누른 뒤 반려하세요.' : ''));
         go.disabled = cancel.disabled = false;
         c.querySelectorAll('.acts .fail').forEach(b => b.disabled = false);
         c.querySelectorAll('.acts .ok').forEach(b => b.disabled = w.payoutBlocked === true);
@@ -2248,7 +2367,7 @@
       const heldTotal = list.filter(w => !inBundle.has(w) && heldOf(w)).length;
       list.filter(w => !inBundle.has(w)).forEach(w => {
         if (status === 'PENDING' && heldOf(w) && !heldDivided) { heldDivided = true; pl.appendChild(el('div', 'cp-divider held', '⏸ 보류 — 보내지 마세요 ' + heldTotal + '건 (며칠 뒤 다시 판단)')); }
-        if (status === 'PENDING' && w.sentAt && !divided) { divided = true; pl.appendChild(el('div', 'cp-divider', '📤 송금 보냄 — 입금 확인 대기 ' + sentTotal + '건 (확인되면 [완료])')); }
+        if (status === 'PENDING' && w.sentAt && !divided) { divided = true; pl.appendChild(el('div', 'cp-divider', '📤 송금 보냄 — 입금 확인 대기 ' + sentTotal + '건 (들어갔으면 [완료] · 센트비가 돌려줬으면 그 시도에 [↩ 환불됨])')); }
         try { pl.appendChild(card(w)); } catch (e) { pl.appendChild(el('div', 'air-row bad', '표시 실패 #' + w.id + ' — ' + e.message)); }
       });
       if (!list.length) empty(NAMES[appId] + ' — ' + (status === 'PENDING' ? '대기 건이 없습니다 🎉' : '해당 건이 없습니다'));
