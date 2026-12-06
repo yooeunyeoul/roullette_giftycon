@@ -1287,8 +1287,19 @@
   //     · PROCESSING(응답 없음 = 송금 여부 불명) → 그 건은 처리중으로 두고 계속(10/30 오너), 단 연속 3건이면 멈춤
   //     · 네트워크 오류·401/403/5xx(서버 응답 자체를 못 받음) → 멈춤
   //     · 409(이미 처리됨)·404·리로들리 송금 실패(환불됨) → 그 건만 실패 목록에 넣고 계속
+  //   ★ 12/7 오너: 리로들리 '거절'(통신사 비활성 등, 12/6 남아공 4개 통신사 409 'operator disabled')이 앞에 있으면
+  //     뒤 건(나이지리아 등)까지 멈추던 문제 → 거절은 **그 나라만** 건너뛰고(같은 나라 남은 건은 보내지 않고 대기로 둔다)
+  //     다른 나라는 계속 보낸다. 잔액 부족으로 보이는 문구(balance/insufficient/잔액)일 때와,
+  //     서로 다른 나라에서 거절이 연달아 3번이면(잔액 부족일 수 있다) 멈춘다. 잔액 사전 검사(remainBy)는 그대로.
   //   끝나면 목록을 **한 번만** 다시 불러온다(잔액·남은 건 갱신).
   // ★ 11/08 보류 건은 🟢 여도 일괄 승인에 넣지 않는다(보내지 않기로 한 돈).
+  // 실패 문구 분류(순수 함수 — _tests/air-batch.test.js 가 잠근다). 'balance' 면 멈춤, 'reject' 면 그 나라만 건너뜀, 'fail' 이면 그 건만.
+  function airFailKind(why) {
+    const t = String(why || '');
+    if (/balance|insufficient|잔액/i.test(t)) return 'balance';
+    if (/거절|reject|disabled|비활성/i.test(t)) return 'reject';
+    return 'fail';
+  }
   const isGreen = (w) => { if (w.heldAt || !canSendOf(w)) return false; const r = normRisk(w.risk); return !!r && r.level === 'green'; };
   const amtOf = (w) => Number(w.sentUsd ?? w.amountUsd ?? 0);
   const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -1331,8 +1342,9 @@
     const btn = $('airBatchBtn'); btn.disabled = true;
     const stopBtn = $('airBatchStop'); stopBtn.classList.remove('hidden'); stopBtn.disabled = false;
     const remainBy = {}; accts.forEach(a => { remainBy[a] = balOf(a) == null ? null : Math.round(Number(balOf(a)) * 100); });   // 센트
-    let ok = 0, sent = 0, stopped = '', procRun = 0;
-    const failed = [], waiting = [];
+    let ok = 0, sent = 0, stopped = '', procRun = 0, rejectRun = 0;
+    const failed = [], waiting = [], skipped = [];
+    const rejectedCc = new Set();   // 리로들리가 거절한 나라 — 같은 나라 남은 건은 보내지 않는다(대기 그대로)
     const label = (w) => (isAll() ? '[' + NAMES[appOf(w)] + '] ' : '') + usd(amtOf(w)) + ' ' + (w.countryCode || '??') + ' 📞 ' + (w.phone || '');
     // ★ 10/30 오너: 한 건이 10초 넘게 걸리면 기다리지 않고 다음 건으로 넘어간다. 늦은 건은 서버가 끝까지 처리하고
     //   (PENDING→PROCESSING 조건부 선점이라 이중 송금 없음) 응답이 오면 그 줄을 갱신한다. 동시에 물려 있는 건 최대 3개(늦은 2 + 지금 1) —
@@ -1347,11 +1359,19 @@
         stopped = label(w) + ' — 결과 불명: ' + e.message + ' (다시 누르지 말고 처리중/완료 탭 확인)';
         setRow(row, 'wait', '⏳ 결과 불명 — 처리중 탭에서 확인', w); return 'stop';
       }
-      if (r.status === 'COMPLETED') { ok++; procRun = 0; setRow(row, 'ok', '✅ 송금 성공', w); return; }
+      if (r.status === 'COMPLETED') { ok++; procRun = 0; rejectRun = 0; setRow(row, 'ok', '✅ 송금 성공', w); return; }
       if (r.status === 'FAILED') {
         const why = r.errorMessage || '송금 실패'; procRun = 0;
         failed.push(label(w) + ' — ' + why); setRow(row, 'bad', '❌ ' + why, w);
-        if (/거절|balance|insufficient/i.test(why)) { stopped = '리로들리가 요청을 거절 — 잔액 부족일 수 있어 멈춤. 잔액 확인 뒤 다시 누르세요'; return 'stop'; }
+        const kind = airFailKind(why);
+        if (kind === 'balance') { stopped = '리로들리 잔액 부족으로 보여 멈춤. 잔액 확인 뒤 다시 누르세요'; return 'stop'; }
+        if (kind === 'reject') {
+          const cc = w.countryCode || '??';
+          if (!rejectedCc.has(cc)) { rejectedCc.add(cc); rejectRun++; }
+          if (rejectRun >= 3) { stopped = '서로 다른 나라에서 리로들리 거절이 연달아 3번 — 잔액 부족일 수 있어 멈춤. 잔액 확인 뒤 다시 누르세요'; return 'stop'; }
+          return;
+        }
+        rejectRun = 0;
         return;
       }
       // PROCESSING = 리로들리 응답 없음. 그 건만 처리중으로 두고 계속, 연속 3건이면 멈춤(서버 정합성 점검이 5분 안에 확정).
@@ -1365,6 +1385,12 @@
         if (batchStop) { stopped = '중지 버튼 — 남은 ' + (queue.length - i) + '건은 안 보냄'; break; }
         while (late.size >= MAX_LATE && !stopped) { btn.textContent = '응답 대기 중(늦은 ' + late.size + '건)…'; await Promise.race(late); }
         if (stopped) break;
+        if (rejectedCc.has(w.countryCode || '??')) {   // 이 나라는 리로들리가 거절 중 — 보내지 않고 대기로 둔다
+          skipped.push(label(w));
+          const c0 = document.querySelector('#airList .card[data-air-id="' + CSS.escape(String(w.id)) + '"]');
+          if (c0) collapse(w, c0, 'wait', '⏭ 안 보냄 — 이 나라 통신사를 리로들리가 거절 중(대기 그대로, 나중에 개별 승인)');
+          continue;
+        }
         const ac = acctOf(w);
         if (remainBy[ac] != null && amtOf(w) > remainBy[ac]) { stopped = '리로들리 잔액 부족 예상(' + (isAll() ? (ac === 'cd' ? '캐시드릴 ' : 'rf ') : '') + '남은 $' + (remainBy[ac] / 100).toFixed(2) + ') — 충전 뒤 다시 누르세요'; break; }
         btn.textContent = '송금 중 ' + (i + 1) + '/' + queue.length + ' · ' + usd(amtOf(w)) + (late.size ? ' · 늦은 ' + late.size + '건' : '');
@@ -1388,7 +1414,8 @@
       const lines = ['🟢 일괄 승인 끝 — 성공 ' + ok + '건 ' + usd(sent) + ' / 대상 ' + queue.length + '건'];
       if (stopped) lines.push('⛔ 멈춤: ' + stopped);
       if (waiting.length) { lines.push('⏳ 처리중(결과 확인 대기 — 다시 누르지 말 것, 5분 안에 자동 확정) ' + waiting.length + '건:'); waiting.forEach(f => lines.push('· ' + f)); }
-      if (failed.length) { lines.push('실패·건너뜀 ' + failed.length + '건:'); failed.forEach(f => lines.push('· ' + f)); }
+      if (failed.length) { lines.push('실패 ' + failed.length + '건(캐시 자동 환불):'); failed.forEach(f => lines.push('· ' + f)); }
+      if (skipped.length) { lines.push('⏭ 안 보냄 ' + skipped.length + '건 — 리로들리가 거절 중인 나라(' + [...rejectedCc].join('·') + '), 대기 그대로:'); skipped.forEach(f => lines.push('· ' + f)); }
       batchBox(lines, stopped || failed.length ? 'bad' : 'ok');
       toast('일괄 승인 끝 — 성공 ' + ok + '건');
       await load(true);   // 끝나고 한 번만 다시 불러온다(잔액·남은 건)
