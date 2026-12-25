@@ -1714,16 +1714,16 @@
       return d.replace(/^0+/, '');
     }
     if (k === 'gcashNumber') {
-      // 12/18 센트비가 앞자리 0 붙은 GCash 번호를 거절 → 0 뺀 10자리(9로 시작)로 입력
-      if (digits.length === 12 && digits.startsWith('63')) return digits.slice(2);
-      if (digits.length === 11 && digits.startsWith('09')) return digits.slice(1);
+      // 센트비 GCash 칸 형식이 바뀐다: ~12/17 09 11자리 → 12/18 0 뺀 10자리 → 12/26 다시 0 붙인 11자리(오너 실송금 확인)
+      if (digits.length === 12 && digits.startsWith('63')) return '0' + digits.slice(2);
+      if (digits.length === 10 && digits.startsWith('9')) return '0' + digits;
       return digits;
     }
     if (k === 'accountNumber' || k === 'branchCode' || k === 'routingNumber') return digits || raw;
     if (k === 'iban') return raw.replace(/[\s-]/g, '').toUpperCase();
     return raw;
   }
-  const SENTBE_HINT = { phoneNumber: '국가번호·맨 앞 0 뺀 번호', gcashNumber: '0 뺀 10자리(9로 시작)', accountNumber: '숫자만' };
+  const SENTBE_HINT = { phoneNumber: '국가번호·맨 앞 0 뺀 번호', gcashNumber: '0 붙인 11자리(09로 시작)', accountNumber: '숫자만' };
 
   function field(k, label, v, country) {
     const orig = String(v);
